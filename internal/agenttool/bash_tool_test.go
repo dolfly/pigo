@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/smallnest/pigo/proc"
 )
 
 func runBash(t *testing.T, tool *BashTool, args map[string]any, onUpdate agentcore.ToolUpdateFunc) (agentcore.AgentToolResult, error) {
@@ -382,3 +385,74 @@ func TestBashToolGitMutationCallback(t *testing.T) {
 	}
 }
 
+// countingProc wraps proc.OS to record Start/Wait calls, proving the bash tool
+// routes child processes through the injected Proc seam instead of os/exec.
+type countingProc struct {
+	proc.OS
+	starts atomic.Int32
+	waits  atomic.Int32
+}
+
+func (p *countingProc) Start(cmd *exec.Cmd) error {
+	p.starts.Add(1)
+	return p.OS.Start(cmd)
+}
+
+func (p *countingProc) Wait(cmd *exec.Cmd) error {
+	p.waits.Add(1)
+	return p.OS.Wait(cmd)
+}
+
+func TestBashToolUsesInjectedProc(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	p := &countingProc{}
+	tool := &BashTool{Proc: p}
+	if _, err := runBash(t, tool, map[string]any{"command": "echo hi"}, nil); err != nil {
+		t.Fatalf("bash failed: %v", err)
+	}
+	if p.starts.Load() != 1 || p.waits.Load() != 1 {
+		t.Errorf("Start/Wait calls = %d/%d, want 1/1 (injected Proc not used)",
+			p.starts.Load(), p.waits.Load())
+	}
+}
+
+// TestBashToolConcurrentNoCrossTalk runs many concurrent foreground commands
+// through the pipe-drain + Start/Wait path and asserts each caller gets its own
+// output and a clean exit. It guards against pipe deadlock and cross-command
+// output interleaving, the two failure modes of the exec.CommandContext removal.
+func TestBashToolConcurrentNoCrossTalk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash not available on windows")
+	}
+	tool := &BashTool{}
+	const n = 100
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			marker := fmt.Sprintf("t-%d", i)
+			raw, err := json.Marshal(map[string]any{"command": "echo " + marker})
+			if err != nil {
+				errs <- err
+				return
+			}
+			res, gerr := tool.Execute(context.Background(), "call-1", raw, nil)
+			if gerr != nil {
+				errs <- fmt.Errorf("%s: %v", marker, gerr)
+				return
+			}
+			if !strings.Contains(resultText(res), marker) {
+				errs <- fmt.Errorf("%s: output missing marker, got %q", marker, resultText(res))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}

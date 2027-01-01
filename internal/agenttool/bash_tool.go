@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/smallnest/pigo/internal/agentcore"
+	"github.com/smallnest/pigo/proc"
 )
 
 // bashDefaultTimeout bounds a command that does not specify one.
@@ -84,6 +86,18 @@ type BashTool struct {
 	// by a foreground command so DeliveryGate / EvidenceStore / semantic tools
 	// stay accurate under bash-only mode.
 	OnFilesMutated func(paths []string)
+	// Proc, when nil, is proc.Default. Embedders whose process reaps every
+	// child (a SIGCHLD wait4(-1) loop) inject a reaper-backed Proc so Start
+	// and Wait do not race that reaper for the same child.
+	Proc proc.Proc
+}
+
+// proc returns the Proc that starts and waits on this tool's child processes.
+func (t *BashTool) proc() proc.Proc {
+	if t.Proc != nil {
+		return t.Proc
+	}
+	return proc.Default
 }
 
 // bashToolArgs is the decoded argument shape for BashTool.
@@ -319,18 +333,56 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 	defer cancel()
 
 	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
-	cmd := exec.CommandContext(runCtx, shell, flag, a.Command)
-	ConfigureProcessGroup(cmd)
+	cmd := exec.Command(shell, flag, a.Command)
+	prepareBashCmd(cmd)
 	if t.Dir != "" {
 		cmd.Dir = t.Dir
 	}
 
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return errorResult(fmt.Sprintf("bash: stdout pipe: %v", err)), nil
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return errorResult(fmt.Sprintf("bash: stderr pipe: %v", err)), nil
+	}
+
 	sw := newBoundedOutput(bashMaxOutputBytes, onUpdate)
-	cmd.Stdout = sw
-	cmd.Stderr = sw
 
 	beforeTree := t.Snap.BeforeBash()
-	err := cmd.Run()
+	if err := t.proc().Start(cmd); err != nil {
+		var execErr *exec.Error
+		if errors.As(err, &execErr) {
+			return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent("")}},
+				fmt.Errorf("bash: could not start shell %q: %v. On Windows install Git Bash or WSL (or configure a shell); commands are bash syntax", shell, execErr.Err)
+		}
+		return errorResult(fmt.Sprintf("bash: could not start command: %v", err)), nil
+	}
+
+	// Cancel the whole process group on timeout. The watcher is explicit rather
+	// than exec.CommandContext's, whose result channel only cmd.Wait drains — a
+	// reaper-backed Proc never calls cmd.Wait, so CommandContext would leak a
+	// goroutine per command.
+	stopCancel := make(chan struct{})
+	defer close(stopCancel)
+	go func() {
+		select {
+		case <-runCtx.Done():
+			_ = killBashCmd(cmd)
+		case <-stopCancel:
+		}
+	}()
+
+	// Drain both pipes concurrently: a command that fills stderr while stdout
+	// is unread would otherwise block forever on the pipe buffer.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(sw, stdout) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(sw, stderr) }()
+	wg.Wait()
+
+	waitErr := t.proc().Wait(cmd)
 	output := sw.Flush()
 	var changed []string
 	var diff string
@@ -361,20 +413,11 @@ func (t *BashTool) Execute(ctx context.Context, id string, args json.RawMessage,
 			fmt.Errorf("bash: command canceled\n%s", output)
 	}
 
-	// A missing interpreter (no bash/powershell/cmd on PATH) surfaces as an
-	// *exec.Error before the command ever runs. Report it with actionable
-	// guidance instead of a bare "code -1", so the model stops retrying blindly.
-	var execErr *exec.Error
-	if errors.As(err, &execErr) {
-		return agentcore.AgentToolResult{Content: agentcore.ContentList{agentcore.NewTextContent(output)}},
-			fmt.Errorf("bash: could not start shell %q: %v. On Windows install Git Bash or WSL (or configure a shell); commands are bash syntax", shell, execErr.Err)
-	}
-
-	if err != nil {
+	if waitErr != nil {
 		exitCode := -1
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			exitCode = ee.ExitCode()
+		var ee *proc.ExitError
+		if errors.As(waitErr, &ee) {
+			exitCode = ee.Code
 		}
 		return agentcore.AgentToolResult{
 				Content: agentcore.ContentList{agentcore.NewTextContent(output)},
@@ -415,35 +458,63 @@ func (t *BashTool) startBackground(a bashToolArgs) (agentcore.AgentToolResult, e
 	}
 
 	shell, flag := resolveShell(t.Shell, runtime.GOOS, shellLookPath)
-	cmd := exec.CommandContext(jobCtx, shell, flag, a.Command)
-	ConfigureProcessGroup(cmd)
+	cmd := exec.Command(shell, flag, a.Command)
+	prepareBashCmd(cmd)
 	if t.Dir != "" {
 		cmd.Dir = t.Dir
 	}
 
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return errorResult(fmt.Sprintf("bash: stdout pipe: %v", err)), nil
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		return errorResult(fmt.Sprintf("bash: stderr pipe: %v", err)), nil
+	}
+
 	job := t.Jobs.create(a.Command, cancel)
 	w := job.writer()
-	cmd.Stdout = w
-	cmd.Stderr = w
 
-	if err := cmd.Start(); err != nil {
+	if err := t.proc().Start(cmd); err != nil {
 		cancel()
 		job.finish(-1, err.Error())
 		return errorResult(fmt.Sprintf("bash: could not start background command: %v", err)), nil
 	}
 
+	// Kill the whole process group when the job context is canceled (kill_bash
+	// or timeout). Explicit watcher, not exec.CommandContext's — see foreground.
+	stopCancel := make(chan struct{})
 	go func() {
-		err := cmd.Wait()
+		select {
+		case <-jobCtx.Done():
+			_ = killBashCmd(cmd)
+		case <-stopCancel:
+		}
+	}()
+
+	// Drain both pipes into the job's bounded buffer concurrently, then wait.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(w, stdout) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(w, stderr) }()
+
+	go func() {
+		waitErr := t.proc().Wait(cmd)
+		wg.Wait()
+		close(stopCancel)
 		cancel()
 		exitCode := 0
 		errMsg := ""
-		if err != nil {
+		if waitErr != nil {
 			exitCode = -1
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				exitCode = ee.ExitCode()
+			var ee *proc.ExitError
+			if errors.As(waitErr, &ee) {
+				exitCode = ee.Code
 			}
-			errMsg = err.Error()
+			errMsg = waitErr.Error()
 		}
 		job.finish(exitCode, errMsg)
 	}()
